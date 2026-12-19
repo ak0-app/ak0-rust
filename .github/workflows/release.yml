@@ -1,0 +1,119 @@
+name: Release Rust SDK
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      registry:
+        description: Select a version tag in "Use workflow from"
+        required: true
+        default: github
+        type: choice
+        options: [github, bootstrap, trusted]
+
+permissions:
+  contents: read
+concurrency:
+  group: rust-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.ref_type == 'tag' && github.repository == 'ak0-app/ak0-rust'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify release identity and package
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e --arg v "${GITHUB_REF_NAME#v}" '.packages | length == 1 and .[0].name == "ak0-auth" and .[0].version == $v'
+          cargo package --locked
+          cd target/package
+          sha256sum "ak0-auth-${GITHUB_REF_NAME#v}.crate" > SHA256SUMS
+      - name: Publish the GitHub release once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "GitHub release already exists."
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "AK0 Rust SDK $GITHUB_REF_NAME" \
+            --notes "Use the tagged Git dependency in README.md. The crate archive and its SHA-256 checksum are attached." \
+            "target/package/ak0-auth-${GITHUB_REF_NAME#v}.crate" target/package/SHA256SUMS
+
+  crates-io:
+    needs: package
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.registry != 'github') ||
+      (github.event_name == 'push' && vars.CRATES_IO_TRUSTED_PUBLISHING == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check the selected tag and release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag_sha=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${GITHUB_REF_NAME}" | cut -f1)
+          test "$tag_sha" = "$GITHUB_SHA"
+          cargo package --locked
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          cd target/package
+          sha256sum "ak0-auth-${GITHUB_REF_NAME#v}.crate" | cmp - "$RUNNER_TEMP/SHA256SUMS"
+      - name: Check for an existing publication
+        id: published
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          result="$RUNNER_TEMP/crate.json"
+          status=$(curl -sSL --retry 3 -A "ak0-auth release (https://github.com/ak0-app/ak0-rust)" \
+            -o "$result" -w "%{http_code}" "https://crates.io/api/v1/crates/ak0-auth/$version")
+          case "$status" in
+            200)
+              checksum=$(jq -er '.version.checksum' "$result")
+              echo "$checksum  target/package/ak0-auth-$version.crate" | sha256sum -c -
+              echo 'exists=true' >> "$GITHUB_OUTPUT"
+              ;;
+            404) echo 'exists=false' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Unexpected registry response $status"; exit 1 ;;
+          esac
+      - name: Obtain a short-lived registry token
+        if: steps.published.outputs.exists == 'false' && inputs.registry != 'bootstrap'
+        id: registry
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish the first version
+        if: steps.published.outputs.exists == 'false' && inputs.registry == 'bootstrap'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          test -n "$CARGO_REGISTRY_TOKEN" || { echo "::error::Configure the crates-io environment's bootstrap token"; exit 1; }
+          cargo publish --locked --registry crates-io
+      - name: Publish with trusted publishing
+        if: steps.published.outputs.exists == 'false' && inputs.registry != 'bootstrap'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.registry.outputs.token }}
+        run: cargo publish --locked --registry crates-io
+      - name: Verify the registry checksum
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 5 \
+            "https://static.crates.io/crates/ak0-auth/ak0-auth-$version.crate" -o "$RUNNER_TEMP/registry.crate"
+          cmp "$RUNNER_TEMP/registry.crate" "target/package/ak0-auth-$version.crate"

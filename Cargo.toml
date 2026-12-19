@@ -1,0 +1,24 @@
+[package]
+name = "ak0-auth"
+version = "1.0.1"
+description = "Asynchronous server SDK for the AK0 Product Auth API"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ak0-app/ak0-rust"
+homepage = "https://ak0.app"
+documentation = "https://ak0.app/docs/sdk"
+readme = "README.md"
+publish = ["crates-io"]
+include = ["src/**", "tests/**", "examples/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+
+[dev-dependencies]
+tiny_http = "0.12"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
